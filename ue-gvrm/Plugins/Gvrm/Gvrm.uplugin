@@ -1,0 +1,16 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "gvrm",
+	"Description": ".gvrm avatars (Gaussian splats rigged to a VRM skeleton), on VRM4U and StarLightGS",
+	"Category": "Rendering",
+	"Modules": [
+		{ "Name": "Gvrm", "Type": "Runtime", "LoadingPhase": "Default" },
+		{ "Name": "GvrmEditor", "Type": "Editor", "LoadingPhase": "Default" }
+	],
+	"Plugins": [
+		{ "Name": "StarLightGS", "Enabled": true },
+		{ "Name": "VRM4U", "Enabled": true }
+	]
+}

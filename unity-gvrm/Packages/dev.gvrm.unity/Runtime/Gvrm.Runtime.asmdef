@@ -1,0 +1,7 @@
+{
+  "name": "Gvrm.Runtime",
+  "rootNamespace": "Gvrm",
+  "references": ["GaussianSplatting"],
+  "allowUnsafeCode": false,
+  "autoReferenced": true
+}

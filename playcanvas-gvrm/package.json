@@ -1,0 +1,12 @@
+{
+  "name": "playcanvas-gvrm",
+  "version": "0.1.0",
+  "description": ".gvrm avatars in PlayCanvas",
+  "type": "module",
+  "license": "MIT",
+  "exports": "./src/index.ts",
+  "scripts": { "dev": "rsbuild dev", "build": "rsbuild build", "typecheck": "tsc" },
+  "dependencies": { "fflate": "^0.8.2" },
+  "peerDependencies": { "playcanvas": "^2.24.0" },
+  "devDependencies": { "@rsbuild/core": "^2.2.11", "@webgpu/types": "^0.1.0", "playcanvas": "^2.24.2", "typescript": "^5.6.0" }
+}

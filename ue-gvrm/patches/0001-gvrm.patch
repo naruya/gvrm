@@ -1,0 +1,382 @@
+diff --git a/Shaders/GSCompute.usf b/Shaders/GSCompute.usf
+index 1e957cc..97c6dc9 100644
+--- a/Shaders/GSCompute.usf
++++ b/Shaders/GSCompute.usf
+@@ -129,6 +129,27 @@ groupshared uint2 GS_SSVelocity[THREADGROUP_SIZE_1D];
+ 
+ groupshared uint GS_Depth[THREADGROUP_SIZE_1D];
+ 
++// gvrm: the view-dependent colour, SH degrees 1 to 3 (f_rest_*, channel by channel), seen along Dir in the PLY's axes
++float3 GvrmSphericalHarmonics(uint SplatIndex, float3 Dir)
++{
++	uint Count, Stride;
++	GSResources.HighOrderSH.GetDimensions(Count, Stride);
++	if (Count < (SplatIndex + 1) * 45) return 0;
++	const float x = Dir.x, y = Dir.y, z = Dir.z, xx = x * x, yy = y * y, zz = z * z;
++	const float Basis[15] = {
++		-0.4886025f * y, 0.4886025f * z, -0.4886025f * x,
++		1.0925484f * x * y, -1.0925484f * y * z, 0.3153916f * (2 * zz - xx - yy), -1.0925484f * x * z, 0.5462742f * (xx - yy),
++		-0.5900436f * y * (3 * xx - yy), 2.8906114f * x * y * z, -0.4570458f * y * (4 * zz - xx - yy), 0.3731763f * z * (2 * zz - 3 * xx - 3 * yy),
++		-0.4570458f * x * (4 * zz - xx - yy), 1.4453057f * z * (xx - yy), -0.5900436f * x * (xx - 3 * yy) };
++	float3 Color = 0;
++	for (uint k = 0; k < 15; ++k)
++	{
++		const uint At = SplatIndex * 45 + k;
++		Color += Basis[k] * float3(GSResources.HighOrderSH[At], GSResources.HighOrderSH[At + 15], GSResources.HighOrderSH[At + 30]);
++	}
++	return Color;
++}
++
+ 
+ [numthreads(THREADGROUP_SIZE_1D, 1, 1)]
+ void GSPrepass(uint3 DispatchThreadId : SV_DispatchThreadID, uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+@@ -155,11 +176,48 @@ void GSPrepass(uint3 DispatchThreadId : SV_DispatchThreadID, uint3 GroupId : SV_
+ 	if (SplatIndex < GSResources.SplatCount && GSResources.SHAndOpacities[SplatIndex].a > SplatOpacityThreshold)
+     {
+ 	    float3 LocalPosition = GSResources.Positions[SplatIndex];
++		// gvrm: dual-quaternion skinning, this frame's and (for the velocity) the last one's; a bone's rows: real, dual
++		float3 PrevLocalPosition = LocalPosition;
++		float3x3 SkinLinear = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
++		{
++			const float4 W = GSResources.SkinWeights[SplatIndex];
++			if (dot(W, 1.0f) > 0.0f)
++			{
++				const uint Packed = GSResources.SkinIndices[SplatIndex];
++				float4 Br = 0, Bd = 0, Pr = 0, Pd = 0;
++				float4 Ref = 0, PRef = 0;
++				UNROLL
++				for (int k = 0; k < 4; ++k)
++				{
++					const uint Slot = (Packed >> (8 * k)) & 0xFFu;
++					const float4 Qr = GSResources.BoneRows[Slot * 2], Qd = GSResources.BoneRows[Slot * 2 + 1];
++					const uint PrevBase = (256u + Slot) * 2;
++					const float4 PQr = GSResources.BoneRows[PrevBase], PQd = GSResources.BoneRows[PrevBase + 1];
++					if (k == 0) { Ref = Qr; PRef = PQr; }
++					const float Wk = W[k] * (dot(Ref, Qr) < 0.0f ? -1.0f : 1.0f);
++					const float PWk = W[k] * (dot(PRef, PQr) < 0.0f ? -1.0f : 1.0f);
++					Br += Wk * Qr; Bd += Wk * Qd; Pr += PWk * PQr; Pd += PWk * PQd;
++				}
++				const float Ln = max(length(Br), 1e-8f), PLn = max(length(Pr), 1e-8f);
++				Br /= Ln; Bd /= Ln; Pr /= PLn; Pd /= PLn;
++				const float3 X = LocalPosition;
++				LocalPosition = X + 2.0f * cross(Br.xyz, cross(Br.xyz, X) + Br.w * X) + 2.0f * (Br.w * Bd.xyz - Bd.w * Br.xyz + cross(Br.xyz, Bd.xyz));
++				PrevLocalPosition = X + 2.0f * cross(Pr.xyz, cross(Pr.xyz, X) + Pr.w * X) + 2.0f * (Pr.w * Pd.xyz - Pd.w * Pr.xyz + cross(Pr.xyz, Pd.xyz));
++				const float x = Br.x, y = Br.y, z = Br.z, w = Br.w;
++				SkinLinear = float3x3(
++					1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
++					2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
++					2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y));
++			}
++		}
+ 	    float4 TranslatedWorldPosition = DFTransformLocalToTranslatedWorld(LocalPosition, MakeDFMatrix4x3(Primitive.PositionHigh, Primitive.LocalToRelativeWorld), PrimaryView.PreViewTranslation);
+-		float4 PrevTranslatedWorldPosition = DFTransformLocalToTranslatedWorld(LocalPosition, MakeDFMatrix4x3(Primitive.PositionHigh, Primitive.PreviousLocalToRelativeWorld), PrimaryView.PrevPreViewTranslation);
++		// the direction the splat is seen in, turned back by its bones; the importer takes the PLY's (x, y, z) as (z, x, -y)
++		float3 RestViewDirection = normalize(mul(mul(TranslatedWorldPosition.xyz - PrimaryView.TranslatedWorldCameraOrigin, (float3x3) Primitive.RelativeWorldToLocal), SkinLinear));
++		RestViewDirection = float3(RestViewDirection.y, -RestViewDirection.z, RestViewDirection.x);
++		float4 PrevTranslatedWorldPosition = DFTransformLocalToTranslatedWorld(PrevLocalPosition, MakeDFMatrix4x3(Primitive.PositionHigh, Primitive.PreviousLocalToRelativeWorld), PrimaryView.PrevPreViewTranslation);
+ 
+ 		float3x3 ScaleMatrix = VecToScaleMatrix(GSResources.Scales[SplatIndex] * Primitive.NonUniformScale.xyz * Primitive.NonUniformScale.xyz * SplatScaleMultiplier);
+-		float3x3 RotationMatrix = mul((float3x3) Primitive.RelativeWorldToLocal, QuatToMatrix(GSResources.Orientations[SplatIndex]));
++		float3x3 RotationMatrix = mul((float3x3) Primitive.RelativeWorldToLocal, mul(SkinLinear, QuatToMatrix(GSResources.Orientations[SplatIndex])));
+ 
+ 		// Calculate covariance matrix
+ 		float3x3 T = mul(RotationMatrix, ScaleMatrix);
+@@ -199,7 +257,7 @@ void GSPrepass(uint3 DispatchThreadId : SV_DispatchThreadID, uint3 GroupId : SV_
+ 			true,
+ 			false
+ 		);
+-		bVisible &= FrustumCullData.bIsVisible;
++		bVisible = bVisible && (FrustumCullData.bIsVisible);
+ 
+ 		if (bVisible)
+ 		{
+@@ -239,6 +297,9 @@ void GSPrepass(uint3 DispatchThreadId : SV_DispatchThreadID, uint3 GroupId : SV_
+ 
+ 		    // Determine conic for the splat
+ 			float Determinant = X * Y - Covariance * Covariance;
++			// gvrm: gsplat's antialiased mode: the 0.3 px blur above keeps the splat's total weight
++			const float DetNoBlur = Covariance2D[0][0] * Covariance2D[1][1] - Covariance * Covariance;
++			const float AACompensation = sqrt(max(DetNoBlur / max(Determinant, 1e-12f), 0.0f));
+ 			float3 Conic = float3(Y, Covariance, X) / Determinant;
+ 
+ 		    // Finally calculate the bounds of a screenspace quad that will be rasterized for this splat
+@@ -269,7 +330,7 @@ void GSPrepass(uint3 DispatchThreadId : SV_DispatchThreadID, uint3 GroupId : SV_
+ 					// Multiply by 100 again to convert to Unreal units
+ 					float Depth = ConvertToDeviceZ(100.0f * ViewPosition.z);
+ 					FScreenRect ScreenRect = GetScreenRect(int4(0, 0, HZBViewSize), float3(Min, Depth), float3(Max, Depth), 4);
+-					bVisible &= IsVisibleHZB(ScreenRect, true);
++					bVisible = bVisible && (IsVisibleHZB(ScreenRect, true));
+ 				}
+ 
+ 		    	if (bVisible)
+@@ -282,7 +343,7 @@ void GSPrepass(uint3 DispatchThreadId : SV_DispatchThreadID, uint3 GroupId : SV_
+ 					GS_SSScale[Index] = float4(MajorAxisMultiplier, MinorAxisMultiplier);
+ 					GS_Conic[Index] = Conic;
+ 	        
+-					GS_ColorOpacity[Index] = GSResources.SHAndOpacities[SplatIndex];
++					GS_ColorOpacity[Index] = float4(max(GSResources.SHAndOpacities[SplatIndex].rgb + GvrmSphericalHarmonics(SplatIndex, RestViewDirection), 0.0f), GSResources.SHAndOpacities[SplatIndex].a * AACompensation);
+ 
+ 					GS_Depth[Index] = order_preserving_float_map(ViewPosition.z);
+ 
+diff --git a/Shaders/GSplatCulling.usf b/Shaders/GSplatCulling.usf
+index a7c9734..c12e973 100644
+--- a/Shaders/GSplatCulling.usf
++++ b/Shaders/GSplatCulling.usf
+@@ -171,16 +171,16 @@ void GSplatCullingCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
+ 			switch (ClippingVolume.GetMode())
+ 			{
+ 				case GAUSSIANS_CLIPPING_MODE_CLIP_INSIDE_ALL:
+-					bVisible &= Intersection < 2; // Visible if splat is not entirely inside volume
++					bVisible = bVisible && (Intersection < 2); // Visible if splat is not entirely inside volume
+ 					break;
+ 				case GAUSSIANS_CLIPPING_MODE_CLIP_INSIDE_ANY:
+-					bVisible &= Intersection == 0; // Visible if splat does not intersect volume at all
++					bVisible = bVisible && (Intersection == 0); // Visible if splat does not intersect volume at all
+ 					break;
+ 				case GAUSSIANS_CLIPPING_MODE_CLIP_OUTSIDE_ALL:
+-					bVisible &= Intersection > 0; // Visible if splat intersects in any way
++					bVisible = bVisible && (Intersection > 0); // Visible if splat intersects in any way
+ 					break;
+ 				case GAUSSIANS_CLIPPING_MODE_CLIP_OUTSIDE_ANY:
+-					bVisible &= Intersection == 2; // Visible only if splat is completely contained
++					bVisible = bVisible && (Intersection == 2); // Visible only if splat is completely contained
+ 					break;
+ 				default:
+ 					break;
+diff --git a/Shaders/GvrmSrgbComposite.usf b/Shaders/GvrmSrgbComposite.usf
+new file mode 100644
+index 0000000..4d4112b
+--- /dev/null
++++ b/Shaders/GvrmSrgbComposite.usf
+@@ -0,0 +1,22 @@
++// gvrm: the unlit splats, blended in sRGB (as 3DGS is trained) into SplatAccum, premultiplied, over the linear scene colour
++#include "/Engine/Private/Common.ush"
++#include "/Engine/Private/GammaCorrectionCommon.ush"
++
++Texture2D SplatAccum;
++Texture2D SceneColorCopy;
++
++void MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
++{
++	const int3 P = int3(SvPosition.xy, 0);
++	const float4 A = SplatAccum.Load(P);
++	const float4 B = SceneColorCopy.Load(P);
++	if (A.a <= 1.0f / 1024.0f)
++	{
++		OutColor = B;
++		return;
++	}
++	const float PreExposure = View.PreExposure;
++	const float3 Bg = LinearToSrgb(saturate(B.rgb / PreExposure));
++	const float3 S = saturate(A.rgb + (1.0f - A.a) * Bg);
++	OutColor = float4(sRGBToLinear(S) * PreExposure, B.a);
++}
+diff --git a/Source/Gaussians/Public/GSplatImportData.h b/Source/Gaussians/Public/GSplatImportData.h
+index 39ba799..ad16660 100644
+--- a/Source/Gaussians/Public/GSplatImportData.h
++++ b/Source/Gaussians/Public/GSplatImportData.h
+@@ -45,7 +45,7 @@ public:
+ 	UPROPERTY()
+ 	bool bImportNormals = false;
+ 	UPROPERTY()
+-	bool bImportHighOrderSH = false;
++	bool bImportHighOrderSH = true;
+ 	UPROPERTY()
+ 	bool bImportMetallicRoughness = false;
+ 
+diff --git a/Source/GaussiansRenderer/Private/GSViewExtension.cpp b/Source/GaussiansRenderer/Private/GSViewExtension.cpp
+index 8c91e5b..73e29d6 100644
+--- a/Source/GaussiansRenderer/Private/GSViewExtension.cpp
++++ b/Source/GaussiansRenderer/Private/GSViewExtension.cpp
+@@ -13,6 +13,31 @@
+ 
+ #include "Subsystems/WorldSubsystem.h"
+ 
++#include "ScreenPass.h"
++#include "GlobalShader.h"
++#include "ShaderParameterStruct.h"
++
++static TAutoConsoleVariable<bool> CVarGvrmSrgbBlend(
++	TEXT("r.Gaussians.Gvrm.SrgbBlend"),
++	true,
++	TEXT("Blend unlit splats in sRGB (as 3DGS is trained), then composite them over the linear scene colour."),
++	ECVF_RenderThreadSafe
++);
++
++class FGvrmSrgbCompositePS : public FGlobalShader
++{
++	DECLARE_GLOBAL_SHADER(FGvrmSrgbCompositePS);
++	SHADER_USE_PARAMETER_STRUCT(FGvrmSrgbCompositePS, FGlobalShader)
++
++	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
++		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
++		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SplatAccum)
++		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColorCopy)
++		RENDER_TARGET_BINDING_SLOTS()
++	END_SHADER_PARAMETER_STRUCT()
++};
++IMPLEMENT_GLOBAL_SHADER(FGvrmSrgbCompositePS, "/Plugin/StarLightGS/GvrmSrgbComposite.usf", "MainPS", SF_Pixel)
++
+ DEFINE_STAT(STAT_SplatsSubmittedLit)
+ DEFINE_STAT(STAT_SplatsSubmittedUnlit)
+ DEFINE_STAT(STAT_SplatsRenderedLit)
+@@ -162,6 +187,31 @@ void FGSViewExtension::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder
+ 				GaussianSplattingPass(GraphBuilder, InView, RenderTargets, AllProxies, GPUStats.Get());
+ 			}
+ 		}
++		else if (CVarGvrmSrgbBlend.GetValueOnRenderThread() && !NonRelightableProxies.IsEmpty())
++		{
++			FRDGTextureDesc AccumDesc = FRDGTextureDesc::Create2D(
++				SceneColorTexture->Desc.Extent, PF_FloatRGBA, FClearValueBinding::Transparent,
++				TexCreate_RenderTargetable | TexCreate_ShaderResource);
++			FRDGTextureRef Accum = GraphBuilder.CreateTexture(AccumDesc, TEXT("Gvrm.SplatAccum"));
++			FRenderTargetBindingSlots AccumTargets = RenderTargets;
++			AddClearRenderTargetPass(GraphBuilder, Accum, FLinearColor::Transparent); // the pass below may draw nothing
++			AccumTargets[0] = FRenderTargetBinding{ Accum, ERenderTargetLoadAction::ELoad };
++			GaussianSplattingPass(GraphBuilder, InView, AccumTargets, NonRelightableProxies, GPUStats.Get());
++
++			FRDGTextureRef SceneCopy = GraphBuilder.CreateTexture(SceneColorTexture->Desc, TEXT("Gvrm.SceneColorCopy"));
++			AddCopyTexturePass(GraphBuilder, SceneColorTexture, SceneCopy);
++
++			FGvrmSrgbCompositePS::FParameters* P = GraphBuilder.AllocParameters<FGvrmSrgbCompositePS::FParameters>();
++			P->View = ViewInfo.ViewUniformBuffer;
++			P->SplatAccum = Accum;
++			P->SceneColorCopy = SceneCopy;
++			P->RenderTargets[0] = FRenderTargetBinding{ SceneColorTexture, ERenderTargetLoadAction::ELoad };
++			FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(ViewInfo.FeatureLevel);
++			TShaderMapRef<FScreenPassVS> VS(ShaderMap);
++			TShaderMapRef<FGvrmSrgbCompositePS> PS(ShaderMap);
++			const FScreenPassTextureViewport Viewport(SceneColorTexture, ViewInfo.ViewRect);
++			AddDrawScreenPass(GraphBuilder, RDG_EVENT_NAME("Gvrm.SrgbComposite"), ViewInfo, Viewport, Viewport, VS, PS, P);
++		}
+ 		else
+ 		{
+ 			GaussianSplattingPass(GraphBuilder, InView, RenderTargets, NonRelightableProxies, GPUStats.Get());
+diff --git a/Source/GaussiansRenderer/Private/GaussianSplatResource.cpp b/Source/GaussiansRenderer/Private/GaussianSplatResource.cpp
+index 69ff44f..275feda 100644
+--- a/Source/GaussiansRenderer/Private/GaussianSplatResource.cpp
++++ b/Source/GaussiansRenderer/Private/GaussianSplatResource.cpp
+@@ -93,6 +93,16 @@ void FGaussianSplatResource::InitRHI(FRHICommandListBase& RHICmdList)
+ 	HighOrderSHBuffer = CreateBuffer(SplatData.HighOrderHarmonicsCoefficients, TEXT("GaussianSplatHighOrderSH"), SplatData.UseHighOrderSH());
+ 	MetallicRoughnessBuffer = CreateBuffer(SplatData.MetallicRoughness, TEXT("GaussianSplatMetallicRoughness"), SplatData.UseMetallicRoughness());
+ 
++	// gvrm: zero weights: not skinned
++	{
++		TArray<uint32> ZeroIdx; ZeroIdx.SetNumZeroed(SplatData.SplatCount);
++		TArray<FVector4f> ZeroW; ZeroW.SetNumZeroed(SplatData.SplatCount);
++		TArray<FVector4f> Rows; Rows.SetNumZeroed(GvrmMaxBones * 2 * 2);
++		SkinIndicesBuffer = CreateBuffer(ZeroIdx, TEXT("GvrmSkinIndices"));
++		SkinWeightsBuffer = CreateBuffer(ZeroW, TEXT("GvrmSkinWeights"));
++		BoneRowsBuffer = CreateBuffer(Rows, TEXT("GvrmBoneRows"));
++	}
++
+ 	// Create uniform buffer
+ 	FGaussianSplatShaderResources Parameters;
+ 	Parameters.SplatCount = SplatData.SplatCount;
+@@ -106,6 +116,10 @@ void FGaussianSplatResource::InitRHI(FRHICommandListBase& RHICmdList)
+ 	Parameters.HighOrderSH = HighOrderSHBuffer.SRV;
+ 	Parameters.MetallicRoughness = MetallicRoughnessBuffer.SRV;
+ 
++	Parameters.SkinIndices = SkinIndicesBuffer.SRV;
++	Parameters.SkinWeights = SkinWeightsBuffer.SRV;
++	Parameters.BoneRows = BoneRowsBuffer.SRV;
++
+ 	UniformBuffer = TUniformBufferRef<FGaussianSplatShaderResources>::CreateUniformBufferImmediate(Parameters, UniformBuffer_MultiFrame);
+ }
+ 
+@@ -123,6 +137,41 @@ void FGaussianSplatResource::ReleaseRHI()
+ 	NormalsBuffer.SafeRelease();
+ 	HighOrderSHBuffer.SafeRelease();
+ 	MetallicRoughnessBuffer.SafeRelease();
++
++	SkinIndicesBuffer.SafeRelease();
++	SkinWeightsBuffer.SafeRelease();
++	BoneRowsBuffer.SafeRelease();
++}
++
++static void GvrmWrite(FRHICommandListBase& RHICmdList, FBufferRHIRef& Buffer, const void* Data, uint32 Bytes)
++{
++	if (!Buffer.IsValid() || Bytes == 0) return;
++	Bytes = FMath::Min(Bytes, Buffer->GetSize());
++	void* Dst = RHICmdList.LockBuffer(Buffer, 0, Bytes, RLM_WriteOnly);
++	FMemory::Memcpy(Dst, Data, Bytes);
++	RHICmdList.UnlockBuffer(Buffer);
++}
++
++void FGaussianSplatResource::SetSkin(FRHICommandListBase& RHICmdList, const TArray<uint32>& Indices, const TArray<FVector4f>& Weights)
++{
++	check(IsInRenderingThread());
++	if (Indices.Num() != (int32)SplatData.SplatCount || Weights.Num() != (int32)SplatData.SplatCount)
++	{
++		UE_LOG(LogTemp, Warning, TEXT("gvrm: SetSkin: %d / %d entries for %u splats, ignored"), Indices.Num(), Weights.Num(), SplatData.SplatCount);
++		return;
++	}
++	GvrmWrite(RHICmdList, SkinIndicesBuffer.Buffer, Indices.GetData(), Indices.Num() * sizeof(uint32));
++	GvrmWrite(RHICmdList, SkinWeightsBuffer.Buffer, Weights.GetData(), Weights.Num() * sizeof(FVector4f));
++}
++
++void FGaussianSplatResource::SetBones(FRHICommandListBase& RHICmdList, const TArray<FVector4f>& Current, const TArray<FVector4f>& Previous)
++{
++	check(IsInRenderingThread());
++	TArray<FVector4f> Rows;
++	Rows.SetNumZeroed(GvrmMaxBones * 2 * 2);
++	FMemory::Memcpy(Rows.GetData(), Current.GetData(), FMath::Min(Current.Num(), GvrmMaxBones * 2) * sizeof(FVector4f));
++	FMemory::Memcpy(Rows.GetData() + GvrmMaxBones * 2, Previous.GetData(), FMath::Min(Previous.Num(), GvrmMaxBones * 2) * sizeof(FVector4f));
++	GvrmWrite(RHICmdList, BoneRowsBuffer.Buffer, Rows.GetData(), Rows.Num() * sizeof(FVector4f));
+ }
+ 
+ void FGaussianSplatResource::UpdateSplats(FRHICommandListBase& RHICmdList, FGaussianSplatData InSplatData)
+diff --git a/Source/GaussiansRenderer/Private/Rendering/GSRasterizePass.cpp b/Source/GaussiansRenderer/Private/Rendering/GSRasterizePass.cpp
+index 8c0fe32..cdce483 100644
+--- a/Source/GaussiansRenderer/Private/Rendering/GSRasterizePass.cpp
++++ b/Source/GaussiansRenderer/Private/Rendering/GSRasterizePass.cpp
+@@ -153,7 +153,7 @@ using FRelitBlendState = TStaticBlendState<
+ 	/* Velocity: */	   CW_RGBA, BO_Add, BF_InverseDestAlpha, BF_One, BO_Add, BF_InverseDestAlpha, BF_One
+ >;
+ using FUnlitBlendState = TStaticBlendState<
+-	/* Color:    */ CW_RGBA, BO_Add, BF_One, BF_InverseSourceAlpha, BO_Add, BF_SourceAlpha, BF_InverseSourceAlpha,
++	/* Color:    */ CW_RGBA, BO_Add, BF_One, BF_InverseSourceAlpha, BO_Add, BF_One, BF_InverseSourceAlpha,
+ 	/* Velocity: */ CW_RGBA, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero
+ >;
+ 
+diff --git a/Source/GaussiansRenderer/Public/GaussianSplatResource.h b/Source/GaussiansRenderer/Public/GaussianSplatResource.h
+index e452539..38257f1 100644
+--- a/Source/GaussiansRenderer/Public/GaussianSplatResource.h
++++ b/Source/GaussiansRenderer/Public/GaussianSplatResource.h
+@@ -17,8 +17,16 @@ BEGIN_UNIFORM_BUFFER_STRUCT(FGaussianSplatShaderResources, GAUSSIANSRENDERER_API
+ 	SHADER_PARAMETER_SRV(StructuredBuffer<float3>, Normals)
+ 	SHADER_PARAMETER_SRV(StructuredBuffer<float>, HighOrderSH)
+ 	SHADER_PARAMETER_SRV(StructuredBuffer<float2>, MetallicRoughness)
++
++	// gvrm: skinning. Per splat four bones (a byte each) and their weights (all zero: not skinned); per bone its motion
++	// in the asset's space as a dual quaternion (real, dual), this frame's GvrmMaxBones and then the last one's
++	SHADER_PARAMETER_SRV(StructuredBuffer<uint>, SkinIndices)
++	SHADER_PARAMETER_SRV(StructuredBuffer<float4>, SkinWeights)
++	SHADER_PARAMETER_SRV(StructuredBuffer<float4>, BoneRows)
+ END_UNIFORM_BUFFER_STRUCT()
+ 
++static constexpr int32 GvrmMaxBones = 256;
++
+ BEGIN_UNIFORM_BUFFER_STRUCT(FGaussianSplatPrimitiveShaderResources, GAUSSIANSRENDERER_API)
+ 	SHADER_PARAMETER_SRV(Buffer<uint>, SplatIndexBuffer)
+ 	SHADER_PARAMETER_SRV(Buffer<uint>, SplatIndexCountBuffer)
+@@ -68,6 +76,10 @@ public:
+ 
+ 	// Gets splat count from CPU copy of splat data
+ 	uint32 GetSplatCount() const { return SplatData.SplatCount; }
++
++	// gvrm: skinning, on the render thread: once the bones and weights, every frame the motions (two rows a bone)
++	void SetSkin(FRHICommandListBase& RHICmdList, const TArray<uint32>& Indices, const TArray<FVector4f>& Weights);
++	void SetBones(FRHICommandListBase& RHICmdList, const TArray<FVector4f>& Current, const TArray<FVector4f>& Previous);
+ 	// Checks from CPU copy of splat data if this resource supports relighting
+ 	bool SupportsRelighting() const { return SplatData.SupportsRelighting(); }
+ 
+@@ -99,4 +111,8 @@ private:
+ 	FBufferResources NormalsBuffer;
+ 	FBufferResources HighOrderSHBuffer;
+ 	FBufferResources MetallicRoughnessBuffer;
++
++	FBufferResources SkinIndicesBuffer;
++	FBufferResources SkinWeightsBuffer;
++	FBufferResources BoneRowsBuffer;
+ };

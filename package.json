@@ -1,0 +1,6 @@
+{
+  "name": "gvrm",
+  "private": true,
+  "license": "MIT",
+  "workspaces": ["_core", "babylon-gvrm", "playcanvas-gvrm"]
+}

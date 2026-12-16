@@ -1,0 +1,11 @@
+{
+  "name": "gvrm-core",
+  "version": "0.1.0",
+  "description": "Reading and posing .gvrm avatars, engine-free",
+  "type": "module",
+  "license": "MIT",
+  "exports": "./src/gvrm.ts",
+  "dependencies": {
+    "fflate": "^0.8.2"
+  }
+}

@@ -1,0 +1,176 @@
+diff -ruN dl/UnityGaussianSplatting/package/Runtime/GaussianSplatRenderer.cs GvrmUnity/Packages/org.nesnausk.gaussian-splatting/Runtime/GaussianSplatRenderer.cs
+--- a/package/Runtime/GaussianSplatRenderer.cs
++++ b/package/Runtime/GaussianSplatRenderer.cs
+@@ -466,8 +466,14 @@
+                 m_TemporalAccumulator?.Dispose();
+                 m_TemporalAccumulator = null;
+             }
++            // gvrm: the composite reads a copy of the scene (it blends in sRGB over the scene clamped to 0..1, as the web
++            // viewers do: an HDR background otherwise shows through the splats' last few percent of transparency)
++            int gvrmSceneCopy = Shader.PropertyToID("_GvrmSceneCopy");
++            m_CommandBuffer.GetTemporaryRT(gvrmSceneCopy, -1, -1, 0, FilterMode.Point, RenderTextureFormat.DefaultHDR);
++            m_CommandBuffer.Blit(BuiltinRenderTextureType.CameraTarget, gvrmSceneCopy);
+             m_CommandBuffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+             m_CommandBuffer.DrawProcedural(Matrix4x4.identity, matComposite, 0, MeshTopology.Triangles, 3, 1);
++            m_CommandBuffer.ReleaseTemporaryRT(gvrmSceneCopy);
+             m_CommandBuffer.EndSample(s_ProfCompose);
+             m_CommandBuffer.ReleaseTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatRT);
+             if (reprojected)
+@@ -481,6 +487,12 @@
+         [Tooltip("Path relative to StreamingAssets or current directory, an absolute path, or a URL") ]
+         public string m_SourcePath;
+ 
++        // gvrm (unity-gvrm): optional skinning applied in CSCalcViewData -- per splat four 8-bit bone slots (uint) and
++        // their weights (float4), per slot a dual quaternion (two float4: real, dual) -- and gsplat's antialiased opacity
++        [NonSerialized] public GraphicsBuffer gvrmSkinSlots, gvrmSkinWeights, gvrmSkinBones;
++        [NonSerialized] public bool gvrmAntialiased;
++        static GraphicsBuffer s_GvrmDummy;
++
+         // Call after any runtime changes that affect splat visibility / history
+         public void InvalidateTemporalHistory() => GaussianSplatRenderSystem.instance.InvalidateTemporalHistory();
+ 
+@@ -718,6 +730,14 @@
+             cmb.SetComputeIntParam(cs, Props.SHOrder, m_SHOrder);
+             cmb.SetComputeIntParam(cs, Props.SHOnly, options.m_SHOnly ? 1 : 0);
+ 
++            bool skin = gvrmSkinSlots != null && gvrmSkinWeights != null && gvrmSkinBones != null;
++            s_GvrmDummy ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, 16);
++            cmb.SetComputeBufferParam(cs, kKernelCalcViewData, "_GvrmSkinSlots", skin ? gvrmSkinSlots : s_GvrmDummy);
++            cmb.SetComputeBufferParam(cs, kKernelCalcViewData, "_GvrmSkinWeights", skin ? gvrmSkinWeights : s_GvrmDummy);
++            cmb.SetComputeBufferParam(cs, kKernelCalcViewData, "_GvrmSkinBones", skin ? gvrmSkinBones : s_GvrmDummy);
++            cmb.SetComputeIntParam(cs, "_GvrmSkinEnabled", skin ? 1 : 0);
++            cmb.SetComputeIntParam(cs, "_GvrmAntialiased", gvrmAntialiased ? 1 : 0);
++
+             cs.GetKernelThreadGroupSizes(kKernelCalcViewData, out uint gsX, out _, out _);
+             cmb.DispatchCompute(cs, kKernelCalcViewData, (m_SplatCount + (int)gsX - 1)/(int)gsX, 1, 1);
+         }
+diff -ruN dl/UnityGaussianSplatting/package/Runtime/SPZFileReader.cs GvrmUnity/Packages/org.nesnausk.gaussian-splatting/Runtime/SPZFileReader.cs
+--- a/package/Runtime/SPZFileReader.cs
++++ b/package/Runtime/SPZFileReader.cs
+@@ -32,8 +32,7 @@
+             const int antialiasedFlag = 1;
+             if ((flags & ~antialiasedFlag) != 0)
+                 throw new InvalidDataException($"Unsupported SPZ flags: 0x{flags:X2}");
+-            if ((flags & antialiasedFlag) != 0)
+-                UnityEngine.Debug.LogWarning("This SPZ was trained with antialiasing; rendering will not be fully correct");
++            // (gvrm patch) antialiased splats are drawn with gsplat's opacity compensation: no warning
+             uint tocOffset = 0;
+             if (version == 4)
+             {
+diff -ruN dl/UnityGaussianSplatting/package/Shaders/Resources/GaussianComposite.shader GvrmUnity/Packages/org.nesnausk.gaussian-splatting/Shaders/Resources/GaussianComposite.shader
+--- a/package/Shaders/Resources/GaussianComposite.shader
++++ b/package/Shaders/Resources/GaussianComposite.shader
+@@ -21,11 +21,20 @@
+ 
+ Texture2D _GaussianSplatRT;
+ 
++Texture2D _GvrmSceneCopy;
++
++float3 GvrmLinearToSrgb(float3 c) { return float3(LinearToGammaSpaceExact(c.r), LinearToGammaSpaceExact(c.g), LinearToGammaSpaceExact(c.b)); }
++float3 GvrmSrgbToLinear(float3 c) { return float3(GammaToLinearSpaceExact(c.r), GammaToLinearSpaceExact(c.g), GammaToLinearSpaceExact(c.b)); }
++
+ half4 frag (v2f i) : SV_Target
+ {
+-    half4 col = _GaussianSplatRT.Load(int3(i.vertex.xy, 0));
+-    col.rgb = GammaToLinearSpace(col.a != 0 ? col.rgb/col.a : col.rgb);
+-    return float4(col.rgb, col.a);
++    // gvrm: the splats (premultiplied, in sRGB) over the scene clamped to 0..1 in sRGB, back to linear -- as the web
++    // viewers and ue-gvrm's composite: scene = linear(splats.rgb + (1 - splats.a) * srgb(saturate(scene)))
++    float4 col = _GaussianSplatRT.Load(int3(i.vertex.xy, 0));
++    float4 bg = _GvrmSceneCopy.Load(int3(i.vertex.xy, 0));
++    if (col.a <= 1.0 / 1024.0) return bg;
++    float3 s = saturate(col.rgb + (1.0 - col.a) * GvrmLinearToSrgb(saturate(bg.rgb)));
++    return float4(GvrmSrgbToLinear(s), bg.a);
+ }
+ ENDCG
+     SubShader
+@@ -34,10 +43,10 @@
+         ZTest Always
+         Cull Off
+ 
+-        // Composite splats
++        // Composite splats (gvrm: the blend is done in the shader, over a copy of the scene)
+         Pass
+         {
+-            Blend SrcAlpha OneMinusSrcAlpha
++            Blend Off
+ CGPROGRAM
+ #pragma vertex vert
+ #pragma fragment frag
+diff -ruN dl/UnityGaussianSplatting/package/Shaders/Resources/GaussianSplatUtilities.compute GvrmUnity/Packages/org.nesnausk.gaussian-splatting/Shaders/Resources/GaussianSplatUtilities.compute
+--- a/package/Shaders/Resources/GaussianSplatUtilities.compute
++++ b/package/Shaders/Resources/GaussianSplatUtilities.compute
+@@ -23,6 +23,21 @@
+ #include "GaussianSplatting.hlsl"
+ #include "UnityCG.cginc"
+ 
++// gvrm (unity-gvrm): skinning (four bone slots per splat, a dual quaternion per slot) and gsplat's antialiased opacity
++StructuredBuffer<uint> _GvrmSkinSlots;
++StructuredBuffer<float4> _GvrmSkinWeights;
++StructuredBuffer<float4> _GvrmSkinBones; // per slot: real, dual
++uint _GvrmSkinEnabled;
++uint _GvrmAntialiased;
++float4 GvrmQuatMul(float4 a, float4 b)
++{
++    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
++}
++float3 GvrmQuatRotate(float4 q, float3 v)
++{
++    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
++}
++
+ float4x4 _MatrixObjectToWorld;
+ float4x4 _MatrixWorldToObject;
+ float4x4 _MatrixMV;
+@@ -122,6 +137,28 @@
+ 
+     SplatData splat = LoadSplatGeometry(idx);
+     SplatViewData view = (SplatViewData)0;
++    float4 gvrmQ = float4(0, 0, 0, 1);
++    if (_GvrmSkinEnabled != 0)
++    {
++        uint packed = _GvrmSkinSlots[idx];
++        float4 w = _GvrmSkinWeights[idx];
++        float4 r0 = _GvrmSkinBones[(packed & 255u) * 2];
++        float4 real = 0, dual = 0;
++        [unroll] for (uint k = 0; k < 4; k++)
++        {
++            uint s = (packed >> (8u * k)) & 255u;
++            float wk = w[k];
++            float4 r = _GvrmSkinBones[s * 2], d = _GvrmSkinBones[s * 2 + 1];
++            if (dot(r, r0) < 0) wk = -wk;
++            real += wk * r; dual += wk * d;
++        }
++        float len = length(real);
++        real /= len; dual /= len;
++        float3 t = 2.0 * (real.w * dual.xyz - dual.w * real.xyz + cross(real.xyz, dual.xyz));
++        splat.pos = GvrmQuatRotate(real, splat.pos) + t;
++        splat.rot = GvrmQuatMul(real, splat.rot);
++        gvrmQ = real;
++    }
+     
+     float3 centerWorldPos = mul(_MatrixObjectToWorld, float4(splat.pos,1)).xyz;
+     float4 centerClipPos = mul(_MatrixVP, float4(centerWorldPos, 1));
+@@ -143,6 +180,13 @@
+         cov3d0 *= splatScale2;
+         cov3d1 *= splatScale2;
+         float3 cov2d = CalcCovariance2D(splat.pos, cov3d0, cov3d1, _MatrixMV, _MatrixP, _VecScreenParams);
++        if (_GvrmAntialiased != 0)
++        {
++            // gsplat's antialiased mode: the 0.3 px blur keeps the splat's footprint, its opacity is scaled down
++            float detBlur = cov2d.x * cov2d.z - cov2d.y * cov2d.y;
++            float detOrig = (cov2d.x - 0.3) * (cov2d.z - 0.3) - cov2d.y * cov2d.y;
++            opacityScale *= sqrt(max(0.0, detOrig / detBlur));
++        }
+         
+         float2 axis1, axis2;
+         DecomposeCovariance(cov2d, axis1, axis2);
+@@ -161,7 +205,7 @@
+             LoadSplatColor(idx, splat);
+             float3 worldViewDir = _VecWorldSpaceCameraPos.xyz - centerWorldPos;
+             float3 objViewDir = mul((float3x3)_MatrixWorldToObject, worldViewDir);
+-            objViewDir = normalize(objViewDir);
++            objViewDir = normalize(GvrmQuatRotate(float4(-gvrmQ.xyz, gvrmQ.w), objViewDir));
+ 
+             half4 col;
+             col.rgb = ShadeSH(splat.sh, objViewDir, _SHOrder, _SHOnly != 0);

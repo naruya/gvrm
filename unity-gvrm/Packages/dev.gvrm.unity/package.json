@@ -1,0 +1,9 @@
+{
+  "name": "dev.gvrm.unity",
+  "version": "0.0.1",
+  "displayName": "gvrm",
+  "description": ".gvrm avatars (Gaussian splats rigged to a VRM skeleton) in Unity, on UnityGaussianSplatting (with the gvrm patch)",
+  "unity": "6000.3",
+  "license": "MIT",
+  "dependencies": { "org.nesnausk.gaussian-splatting": "2.0.0" }
+}

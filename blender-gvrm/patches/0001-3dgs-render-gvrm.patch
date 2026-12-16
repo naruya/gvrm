@@ -1,0 +1,279 @@
+diff --color -ru a/assets/vert.glsl b/assets/vert.glsl
+--- a/assets/vert.glsl
++++ b/assets/vert.glsl
+@@ -499,6 +499,14 @@
+     return base_color * (relight_ambient.rgb * relight_ambient.a + irradiance * relight_settings.x + world_lighting);
+ }
+ 
++// skinning (gvrm patch): dual-quaternion blend of up to four bones per splat, in the object's own space
++vec4 skinQuatMul(vec4 a, vec4 b) {
++    return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
++}
++vec3 skinQuatRotate(vec4 q, vec3 v) {
++    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
++}
++
+ void main()
+ {
+     int instance_id = gl_InstanceID;
+@@ -519,6 +527,36 @@
+         texelFetch(gaussian_data, indexTo3D(base_index + 2, texture_width, texture_height), 0).r
+     );
+     
++    bool skinned = false;
++    vec4 skin_real = vec4(0.0, 0.0, 0.0, 1.0);
++    if (skin_on != 0) {
++        int skin_width = textureSize(gaussian_skin, 0).x;
++        vec4 skin_slots = texelFetch(gaussian_skin, indexTo2D(2 * gaussian_index, skin_width), 0);
++        vec4 skin_weights = texelFetch(gaussian_skin, indexTo2D(2 * gaussian_index + 1, skin_width), 0);
++        if (skin_weights.x + skin_weights.y + skin_weights.z + skin_weights.w > 0.0) {
++            int bone_width = textureSize(gaussian_bones, 0).x;
++            vec4 r0 = texelFetch(gaussian_bones, indexTo2D(2 * int(skin_slots.x + 0.5), bone_width), 0);
++            vec4 real = vec4(0.0);
++            vec4 dual = vec4(0.0);
++            for (int k = 0; k < 4; k++) {
++                int b = int(skin_slots[k] + 0.5);
++                float w = skin_weights[k];
++                vec4 r = texelFetch(gaussian_bones, indexTo2D(2 * b, bone_width), 0);
++                vec4 d = texelFetch(gaussian_bones, indexTo2D(2 * b + 1, bone_width), 0);
++                if (dot(r, r0) < 0.0) w = -w;
++                real += w * r;
++                dual += w * d;
++            }
++            float len = length(real);
++            real /= len;
++            dual /= len;
++            vec3 t = 2.0 * (real.w * dual.xyz - dual.w * real.xyz + cross(real.xyz, dual.xyz));
++            g_pos = skinQuatRotate(real, g_pos) + t;
++            skin_real = real;
++            skinned = true;
++        }
++    }
++
+     int object_id = determineObjectFromGaussianIndex(gaussian_index);
+     ObjectMetadata obj_metadata = getObjectMetadata(object_id);
+     
+@@ -537,6 +575,12 @@
+         texelFetch(gaussian_data, indexTo3D(base_index + 6, texture_width, texture_height), 0).r
+     );
+     
++    if (skinned) {
++        // the splat's rotation (w, x, y, z) turned by the skin
++        vec4 q = skinQuatMul(skin_real, vec4(g_rot.y, g_rot.z, g_rot.w, g_rot.x));
++        g_rot = vec4(q.w, q.x, q.y, q.z);
++    }
++
+     vec3 g_scale = vec3(
+         texelFetch(gaussian_data, indexTo3D(base_index + 7, texture_width, texture_height), 0).r,
+         texelFetch(gaussian_data, indexTo3D(base_index + 8, texture_width, texture_height), 0).r,
+@@ -569,6 +613,13 @@
+     
+     vec3 cov2d = computeCov2D(g_pos_view, focal_z, focal_z, tan_fovx, tan_fovy, cov3d, ViewMatrix * obj_metadata.transform, is_orthographic);
+     
++    if (skinned && skin_antialiased != 0) {
++        // gsplat's antialiased mode: the 0.3 px blur (added in computeCov2D) keeps the footprint, the opacity is scaled down
++        float det_blur = cov2d.x * cov2d.z - cov2d.y * cov2d.y;
++        float det_orig = (cov2d.x - 0.3) * (cov2d.z - 0.3) - cov2d.y * cov2d.y;
++        g_opacity *= sqrt(max(0.0, det_orig / det_blur));
++    }
++
+     float det = (cov2d.x * cov2d.z - cov2d.y * cov2d.y);
+     if (det == 0.0) {
+         gl_Position = vec4(0.0, 0.0, 0.0, 0.0);
+@@ -591,6 +642,10 @@
+     
+     if (render_mode != 1) {
+         vec3 view_dir = normalize(g_pos - camera_position);
++        if (skinned) {
++            // SH were fitted in the splat's rest frame: the view direction into the object's space, then back through the skin
++            view_dir = normalize(skinQuatRotate(vec4(-skin_real.xyz, skin_real.w), inverse(mat3(obj_metadata.transform)) * view_dir));
++        }
+         g_color = int(relightGlobalMeta().x + 0.5) == 2
+             ? SH_C0 * getSHCoeff(gaussian_index, 0, texture_width, texture_height) + 0.5
+             : evaluateSH(gaussian_index, view_dir, texture_width, texture_height);
+diff --color -ru a/src/render_comp.py b/src/render_comp.py
+--- a/src/render_comp.py
++++ b/src/render_comp.py
+@@ -500,7 +500,7 @@
+                 indices_data = padded_indices
+             else:
+                 indices_data = sorted_indices
+-            indices_buffer = gpu.types.Buffer('FLOAT', len(indices_data), indices_data.tolist())
++            indices_buffer = gpu.types.Buffer('FLOAT', len(indices_data), indices_data)
+             indices_texture = gpu.types.GPUTexture(
+                 (indices_width, indices_height),
+                 format='R32F',
+@@ -1229,17 +1229,16 @@
+                 # Combine camera and object transforms
+                 combined_transform = view_matrix_np @ object_transform_np
+                 # Transform positions to camera space
+-                positions_homogeneous = np.ones((len(positions), 4), dtype=np.float32)
+-                positions_homogeneous[:, 0:3] = positions
+-                camera_positions = positions_homogeneous @ combined_transform.T
+-                all_camera_positions.append(camera_positions[:, 0:3])
++                # gvrm patch: the depths alone, from a skinning add-on where it has them
++                depths_of = getattr(bpy, 'gaussian_skinned_depths', {}).get(obj_name) or (lambda row: positions @ row[0:3] + row[3])
++                all_camera_positions.append(depths_of(combined_transform[2]))
+             if not all_camera_positions:
+                 debug_print("No valid gaussian positions found for depth sorting")
+                 return False
+             # Merge all camera-space positions
+-            merged_camera_positions = np.concatenate(all_camera_positions, axis=0)
++            merged_camera_positions = np.concatenate(all_camera_positions)
+             # Extract depths (Z values in camera space)
+-            depths = merged_camera_positions[:, 2]
++            depths = merged_camera_positions
+             if len(depths) == 0:
+                 debug_print("No depths found for sorting")
+                 return True
+@@ -1249,11 +1248,11 @@
+             depth_range = depths_max - depths_min
+             if depth_range > 0:
+                 depths_normalized = (depths - depths_min) / depth_range
+-                scale_factor = np.float64(np.iinfo(np.uint32).max) - 1.0
++                scale_factor = 65535.0  # gvrm patch: 16 bits, which numpy sorts by radix
+                 depths_scaled = depths_normalized * scale_factor
+-                depths_uint32 = depths_scaled.astype(np.uint32)
++                depths_uint32 = depths_scaled.astype(np.uint16)
+             else:
+-                depths_uint32 = np.zeros_like(depths, dtype=np.uint32)
++                depths_uint32 = np.zeros_like(depths, dtype=np.uint16)
+             # Sort indices by depth
+             sorted_indices = np.argsort(depths_uint32, kind='stable').astype(np.float32)
+             # Update global indices texture
+@@ -1267,7 +1266,7 @@
+                     indices_data = padded_indices
+                 else:
+                     indices_data = sorted_indices
+-                indices_buffer = gpu.types.Buffer('FLOAT', len(indices_data), indices_data.tolist())
++                indices_buffer = gpu.types.Buffer('FLOAT', len(indices_data), indices_data)
+                 bpy.gaussian_indices_texture = gpu.types.GPUTexture(
+                     (indices_width, indices_height),
+                     format='R32F',
+@@ -1442,6 +1441,27 @@
+                             bpy.gaussian_quad_shader.uniform_sampler("sorted_indices", bpy.gaussian_indices_texture)
+                             bpy.gaussian_quad_shader.uniform_sampler("blender_depth", depth_tex_to_use)
+                             bpy.gaussian_quad_shader.uniform_sampler("object_metadata", bpy.gaussian_metadata_texture)
++                            # skinning (gvrm patch): let a skinning add-on prepare its textures (in this GPU context), then bind them or empties
++                            _skin_prepare = getattr(bpy, "gaussian_skin_prepare", None)
++                            if _skin_prepare is not None:
++                                try:
++                                    _skin_prepare()
++                                except Exception as _skin_error:
++                                    print(f"3DGS skinning hook failed: {_skin_error}")
++                            _skin_tex = getattr(bpy, "gaussian_skin_texture", None)
++                            _bones_tex = getattr(bpy, "gaussian_bones_texture", None)
++                            if _skin_tex is None or _bones_tex is None:
++                                if getattr(bpy, "gaussian_skin_empty_texture", None) is None:
++                                    bpy.gaussian_skin_empty_texture = gpu.types.GPUTexture((2, 1), format="RGBA32F", data=gpu.types.Buffer("FLOAT", 8, [0.0] * 8))
++                                bpy.gaussian_quad_shader.uniform_sampler("gaussian_skin", bpy.gaussian_skin_empty_texture)
++                                bpy.gaussian_quad_shader.uniform_sampler("gaussian_bones", bpy.gaussian_skin_empty_texture)
++                                bpy.gaussian_quad_shader.uniform_int("skin_on", 0)
++                                bpy.gaussian_quad_shader.uniform_int("skin_antialiased", 0)
++                            else:
++                                bpy.gaussian_quad_shader.uniform_sampler("gaussian_skin", _skin_tex)
++                                bpy.gaussian_quad_shader.uniform_sampler("gaussian_bones", _bones_tex)
++                                bpy.gaussian_quad_shader.uniform_int("skin_on", 1)
++                                bpy.gaussian_quad_shader.uniform_int("skin_antialiased", int(getattr(bpy, "gaussian_skin_antialiased", 0)))
+                             # Draw all gaussians
+                             debug_print(f"Drawing {bpy.gaussian_count:,} gaussians...")
+                             bpy.gaussian_quad_batch.draw_instanced(bpy.gaussian_quad_shader, instance_count=bpy.gaussian_count)
+diff --color -ru a/src/shader_system.py b/src/shader_system.py
+--- a/src/shader_system.py
++++ b/src/shader_system.py
+@@ -76,6 +76,12 @@
+         shader_info.sampler(1, 'FLOAT_2D', "sorted_indices")
+         shader_info.sampler(2, 'FLOAT_2D', "blender_depth")
+         shader_info.sampler(3, 'FLOAT_2D', "object_metadata")
++        # skinning (gvrm patch): per splat four bone slots and weights (gaussian_skin), per bone a dual quaternion
++        # (gaussian_bones); filled by the hook bpy.gaussian_skin_prepare when one is set, else empty (skinning off)
++        shader_info.sampler(13, 'FLOAT_2D', "gaussian_skin")
++        shader_info.sampler(14, 'FLOAT_2D', "gaussian_bones")
++        shader_info.push_constant("INT", "skin_on")
++        shader_info.push_constant("INT", "skin_antialiased")
+         # Interface
+         interface = gpu.types.GPUStageInterfaceInfo("splat_forge_quad_interface")
+         interface.smooth('VEC3', "v_color")
+diff --color -ru a/src/viewport_render.py b/src/viewport_render.py
+--- a/src/viewport_render.py
++++ b/src/viewport_render.py
+@@ -213,7 +213,6 @@
+                 # Clear the force sort flag if it was set
+                 if force_sort:
+                     bpy.gaussian_needs_depth_sort = False
+-                    print("Forced depth sort triggered by script_3")
+                 # Collect all positions from all objects
+                 all_camera_positions = []
+                 view_matrix_np = np.array(view_matrix, dtype=np.float32)
+@@ -228,26 +227,25 @@
+                     # Transform to camera space using current object transform
+                     object_transform_np = np.array(obj.matrix_world, dtype=np.float32)
+                     combined_transform = view_matrix_np @ object_transform_np
+-                    positions_homogeneous = np.ones((len(positions), 4), dtype=np.float32)
+-                    positions_homogeneous[:, 0:3] = positions
+-                    camera_positions = positions_homogeneous @ combined_transform.T
+-                    all_camera_positions.append(camera_positions[:, 0:3])
++                    # gvrm patch: the depths alone, from a skinning add-on where it has them
++                    depths_of = getattr(bpy, 'gaussian_skinned_depths', {}).get(obj_name) or (lambda row: positions @ row[0:3] + row[3])
++                    all_camera_positions.append(depths_of(combined_transform[2]))
+                 if not all_camera_positions:
+                     return False
+                 # Merge all camera positions
+-                merged_camera_positions = np.concatenate(all_camera_positions, axis=0)
+-                depths = merged_camera_positions[:, 2]
++                merged_camera_positions = np.concatenate(all_camera_positions)
++                depths = merged_camera_positions
+                 # Sort depths
+                 depths_min = np.min(depths)
+                 depths_max = np.max(depths)
+                 depth_range = depths_max - depths_min
+                 if depth_range > 0:
+                     depths_normalized = (depths - depths_min) / depth_range
+-                    scale_factor = np.float64(np.iinfo(np.uint32).max) - 1.0
++                    scale_factor = 65535.0  # gvrm patch: 16 bits, which numpy sorts by radix
+                     depths_scaled = depths_normalized * scale_factor
+-                    depths_uint32 = depths_scaled.astype(np.uint32)
++                    depths_uint32 = depths_scaled.astype(np.uint16)
+                 else:
+-                    depths_uint32 = np.zeros_like(depths, dtype=np.uint32)
++                    depths_uint32 = np.zeros_like(depths, dtype=np.uint16)
+                 sorted_indices = np.argsort(depths_uint32, kind='stable').astype(np.float32)
+                 # Update indices texture
+                 if hasattr(bpy, 'gaussian_indices_texture'):
+@@ -260,7 +258,7 @@
+                         indices_data = padded_indices
+                     else:
+                         indices_data = sorted_indices
+-                    indices_buffer = gpu.types.Buffer('FLOAT', len(indices_data), indices_data.tolist())
++                    indices_buffer = gpu.types.Buffer('FLOAT', len(indices_data), indices_data)
+                     bpy.gaussian_indices_texture = gpu.types.GPUTexture(
+                         (indices_width, indices_height),
+                         format='R32F',
+@@ -375,6 +373,27 @@
+                 bpy.gaussian_quad_shader.uniform_sampler("sorted_indices", bpy.gaussian_indices_texture)
+                 bpy.gaussian_quad_shader.uniform_sampler("blender_depth", blender_depth_texture)
+                 bpy.gaussian_quad_shader.uniform_sampler("object_metadata", bpy.gaussian_metadata_texture)
++                # skinning (gvrm patch): let a skinning add-on prepare its textures (in this GPU context), then bind them or empties
++                _skin_prepare = getattr(bpy, "gaussian_skin_prepare", None)
++                if _skin_prepare is not None:
++                    try:
++                        _skin_prepare()
++                    except Exception as _skin_error:
++                        print(f"3DGS skinning hook failed: {_skin_error}")
++                _skin_tex = getattr(bpy, "gaussian_skin_texture", None)
++                _bones_tex = getattr(bpy, "gaussian_bones_texture", None)
++                if _skin_tex is None or _bones_tex is None:
++                    if getattr(bpy, "gaussian_skin_empty_texture", None) is None:
++                        bpy.gaussian_skin_empty_texture = gpu.types.GPUTexture((2, 1), format="RGBA32F", data=gpu.types.Buffer("FLOAT", 8, [0.0] * 8))
++                    bpy.gaussian_quad_shader.uniform_sampler("gaussian_skin", bpy.gaussian_skin_empty_texture)
++                    bpy.gaussian_quad_shader.uniform_sampler("gaussian_bones", bpy.gaussian_skin_empty_texture)
++                    bpy.gaussian_quad_shader.uniform_int("skin_on", 0)
++                    bpy.gaussian_quad_shader.uniform_int("skin_antialiased", 0)
++                else:
++                    bpy.gaussian_quad_shader.uniform_sampler("gaussian_skin", _skin_tex)
++                    bpy.gaussian_quad_shader.uniform_sampler("gaussian_bones", _bones_tex)
++                    bpy.gaussian_quad_shader.uniform_int("skin_on", 1)
++                    bpy.gaussian_quad_shader.uniform_int("skin_antialiased", int(getattr(bpy, "gaussian_skin_antialiased", 0)))
+                 # Draw all gaussians from all objects
+                 bpy.gaussian_quad_batch.draw_instanced(bpy.gaussian_quad_shader, instance_count=bpy.gaussian_count)
+             # ========== STAGE 2: COMPOSITE TO VIEWPORT ==========

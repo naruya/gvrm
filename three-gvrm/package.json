@@ -1,0 +1,16 @@
+{
+  "name": "three-gvrm",
+  "version": "0.1.0",
+  "description": ".gvrm avatars in three.js",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": "./src/index.ts",
+  "scripts": { "dev": "rsbuild dev", "typecheck": "tsc" },
+  "dependencies": { "fflate": "^0.8.2" },
+  "peerDependencies": { "@pixiv/three-vrm": ">=3.0.0", "@sparkjsdev/spark": ">=2.3.0", "three": ">=0.180.0" },
+  "devDependencies": {
+    "@pixiv/three-vrm": "^3.5.5", "@rsbuild/core": "^2.2.11", "@sparkjsdev/spark": "^2.3.1", "@types/three": "^0.186.0",
+    "three": "^0.186.1", "typescript": "^5.6.0"
+  }
+}

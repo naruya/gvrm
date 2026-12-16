@@ -1,0 +1,12 @@
+{
+  "name": "babylon-gvrm",
+  "version": "0.1.0",
+  "description": ".gvrm avatars in Babylon.js",
+  "type": "module",
+  "license": "MIT",
+  "exports": "./src/index.ts",
+  "scripts": { "dev": "rsbuild dev", "build": "rsbuild build", "typecheck": "tsc" },
+  "dependencies": { "fflate": "^0.8.2" },
+  "peerDependencies": { "@babylonjs/core": "^9.37.0" },
+  "devDependencies": { "@babylonjs/core": "^9.37.0", "@rsbuild/core": "^2.2.11", "@webgpu/types": "^0.1.0", "typescript": "^5.6.0" }
+}

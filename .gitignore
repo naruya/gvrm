@@ -1,0 +1,9 @@
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+node_modules
+dist/
+**/public/data
+__pycache__/
+.tmp/
